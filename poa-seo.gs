@@ -292,7 +292,18 @@ function seoTraiterSerp_(items, mots, conc, date) {
   items.forEach(it => {
     const q = (it.searchQuery && it.searchQuery.term) || '';
     if (!q) return;
-    (it.organicResults || []).filter(o => (o.position || 99) <= 10).forEach(o => {
+    // Une même page peut sortir deux fois (bloc « Recettes » en haut, puis lien classique) :
+    // on garde sa meilleure position avec le titre le plus parlant, pour ne pas la compter double.
+    const parUrl = {};
+    (it.organicResults || []).filter(o => (o.position || 99) <= 10 && o.url).forEach(o => {
+      const k = String(o.url).replace(/[#?].*$/, '').replace(/\/$/, '');
+      const d = parUrl[k];
+      if (!d) { parUrl[k] = Object.assign({}, o); return; }
+      d.position = Math.min(d.position || 99, o.position || 99);
+      if (String(o.title || '').length > String(d.title || '').length) d.title = o.title;
+      if (String(o.description || '').length > String(d.description || '').length) d.description = o.description;
+    });
+    Object.keys(parUrl).map(k => parUrl[k]).sort((x, y) => x.position - y.position).forEach(o => {
       const dom = seoDomaine_(o.url);
       lignes.push([date, q, groupe[seoNorm_(q)] || '', 'organique', o.position, dom, seoConcurrentDe_(dom, conc), o.url || '', seoCourt_(o.title, 200), seoCourt_(o.description, 300)]);
     });
@@ -409,6 +420,8 @@ function seoFusionner_(nom, entete, nouvelles, cle) {
     const propres = out.map(r => r.map(v => (typeof v === 'string' && /^[=+\-@]/.test(v) ? "'" + v : v === null || v === undefined ? '' : v)));
     sh.getRange(1, 1, 1, entete.length).setValues([entete]).setFontWeight('bold');
     if (sh.getMaxRows() < propres.length + 1) sh.insertRowsAfter(sh.getMaxRows(), propres.length + 1 - sh.getMaxRows());
+    // Identifiants d'annonces (Meta : 16 chiffres) gardés en texte, sinon le Sheet les affiche en 1,66E+15
+    if (nom === SEO.ADS) { propres.forEach(r => { r[1] = String(r[1]); }); sh.getRange(2, 2, propres.length, 1).setNumberFormat('@'); }
     sh.getRange(2, 1, propres.length, entete.length).setValues(propres);
     const reste = sh.getLastRow() - propres.length - 1;
     if (reste > 0) sh.getRange(propres.length + 2, 1, reste, entete.length).clearContent();
