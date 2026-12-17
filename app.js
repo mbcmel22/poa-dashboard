@@ -1085,7 +1085,7 @@ function renderSources() {
 /* ============================================================
    NAVIGATION, PÉRIODE, ORCHESTRATION
    ============================================================ */
-const PAGES = ['vue', 'reco', 'reseaux', 'concurrents', 'veille', 'landing', 'pub', 'sources'];
+const PAGES = ['vue', 'reco', 'reseaux', 'concurrents', 'seo', 'veille', 'landing', 'pub', 'sources'];
 
 function showPage(id) {
   if (/^reco-/.test(id || '')) id = 'reco'; // ancres des e-mails (#reco-contenus)

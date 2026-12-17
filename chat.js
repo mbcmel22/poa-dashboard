@@ -29,6 +29,9 @@ const CH_POA_FIELDS = [
 const CH_INTENTS = [
   ['aide', /^(aide|help|\?|bonjour|salut|hello)\b|que (peux|sais)|quelles? questions?|exemples?|comment (ca|tu) marche/],
   ['fraicheur', /a jour|mise a jour|fraicheur|date des donnees|derniere? (releve|donnee)|quand .*(releve|actualise)/],
+  ['pubs', /\bpubs?\b|publicit|annonce|\bads?\b|sponsoris|\bsea\b|ad library|campagnes? (payante|google|meta|facebook)/],
+  ['aso', /app ?store|play ?store|google play|\bstores?\b|\baso\b|note (de|sur) l.?app|nombre d.?avis|\bavis\b|etoiles?/],
+  ['seo', /\bseo\b|google|referencement|position(ne|nement)?|premier sur|top ?(3|10)|serp|mots?.?cles?|requetes?|part de voix|classe sur/],
   ['reco', /recommand|\bbrief\b|conseil|que (dois|devrais|faut)|quoi faire|priorit/],
   ['alertes', /alerte|bad ?buzz|virage|polemique|crise|scandale/],
   ['fiche', /fiche|\bton\b|ligne (edito|directrice)|positionnement|\bcible\b|strategie|menace|force|faiblesse|pilier|qui (est|sont)|c.?est quoi|parle.?moi|presente|portrait|a retenir/],
@@ -89,9 +92,19 @@ function chComptes() {
   });
   return out;
 }
+function chComptesSeo(base) {
+  if (typeof SEOD === 'undefined' || !SEOD.data) return base;
+  SEOD.data.conc.forEach(c => {
+    if (base.some(b => chN(b.nom) === chN(c.nom))) return;
+    const alias = new Set([chN(c.nom), chN(c.nom).replace(/\s+/g, '')]);
+    if (c.domaine) { alias.add(chN(c.domaine)); alias.add(chN(c.domaine).split('.')[0]); }
+    base.push({ nom: c.nom, type: c.type === 'nous' ? 'nous' : 'concurrent', seoSeul: true, alias: [...alias].filter(a => a.length >= 2) });
+  });
+  return base;
+}
 
 function chTrouverCompte(t) {
-  const comptes = chComptes(), mots = t.split(' ');
+  const comptes = chComptesSeo(chComptes()), mots = t.split(' ');
   let best = null;
   comptes.forEach(c => c.alias.forEach(a => {
     const re = new RegExp(`(^|[^a-z0-9])@?${a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9]|$)`);
@@ -180,6 +193,7 @@ function repAide() {
       '<b>Comparaisons</b> : « qui publie le plus sur TikTok ? », « classement engagement Instagram »',
       '<b>POA</b> : vues, interactions, visites, abonnés, publications, meilleures publications, audience',
       '<b>Veille</b> : « mentions de POA ce mois-ci », « que dit la presse de Foodvisor ? »',
+      '<b>SEO & SEA</b> : « qui est premier sur « lasagnes healthy » ? », « pubs de Yazio », « note de Jow sur l’App Store »',
       '<b>Périodes</b> : cette semaine, ce mois-ci, mois dernier, en novembre, 30 derniers jours…',
     ])}`, { suggestions: CH_SUGGESTIONS_BASE.slice(0, 4) });
 }
@@ -456,6 +470,80 @@ function repAudience(t, nets) {
   { page: 'reseaux', suggestions: ['Genre de notre audience TikTok', 'Pays de notre audience TikTok'] });
 }
 
+/* ---------- SEO, ASO, publicités (page SEO & SEA) ---------- */
+const chRang = n => (n === 1 ? '1er' : `${n}e`);
+const seoDispo = () => typeof SEOD !== 'undefined' && !!SEOD.data;
+function repSansSeo() {
+  if (typeof SEOD !== 'undefined' && SEOD.loading) return R('<p>Les données SEO sont en cours de chargement. Repose ta question dans quelques secondes.</p>');
+  if (typeof SEOD !== 'undefined' && SEOD.error === 'script') return R('<p>La partie SEO & SEA n’est pas encore branchée dans Apps Script (fichier SEO et ligne <code>action=seo</code> dans doGet).</p>');
+  return repSansIntel();
+}
+function chMotCle(t) {
+  const q = /[«"“]\s*([^»"”]+?)\s*[»"”]/.exec(t);
+  const mots = seoDispo() ? SEOD.data.motscles : [];
+  if (q) return mots.find(m => chN(m.mot) === chN(q[1])) || { mot: q[1].trim(), libre: true };
+  return mots.slice().sort((a, b) => b.mot.length - a.mot.length).find(m => t.includes(chN(m.mot))) || null;
+}
+function repSeo(t, compte) {
+  if (!seoDispo()) return repSansSeo();
+  const D = SEOD.data, j = seoDernier(D.joursSerp), jp = seoAvant(D.joursSerp);
+  if (!j) return R('<p>Pas encore de relevé Google. Le premier arrive dimanche vers 3 h.</p>', { page: 'seo' });
+  const kw = chMotCle(t);
+  if (kw) {
+    const top = D.serp.filter(x => x.d === j && chN(x.kw) === chN(kw.mot) && x.type === 'organique').sort((a, b) => a.pos - b.pos);
+    if (!top.length) return R(`<p>« ${chE(kw.mot)} » ne fait pas partie des mots-clés relevés. Ajoute-le dans l’onglet SEO_motscles du Google Sheet.</p>`, { page: 'seo' });
+    const ads = D.serp.filter(x => x.d === j && chN(x.kw) === chN(kw.mot) && x.type === 'annonce');
+    return R(`<p>Top Google sur <b>« ${chE(kw.mot)} »</b> (relevé du ${chJourCourt(j)}) :</p>
+      ${liste(top.slice(0, 5).map(x => `<b>${x.pos}.</b> ${lienExt(x.url, chE(x.conc || x.dom))} <span class="ch-muted">${chE(court(x.titre, 70))}</span>`))}
+      ${top.some(x => x.conc && x.pos > 5) ? `<p class="ch-muted">Plus bas : ${top.filter(x => x.conc && x.pos > 5).map(x => `${chE(x.conc)} ${chRang(x.pos)}`).join(', ')}</p>` : ''}
+      ${ads.length ? `<p>${plur(ads.length, 'annonce')} au-dessus des résultats : ${[...new Set(ads.map(a => a.conc || a.dom))].map(chE).join(', ')}.</p>` : '<p class="ch-muted">Aucune annonce Google sur cette recherche.</p>'}`,
+    { page: 'seo', suggestions: ['Part de voix Google', 'Territoires libres pour POA'] });
+  }
+  if (/libre|opportunit|territoire/.test(t)) {
+    const l = territoiresLibres(j);
+    return R(l.length ? `<p>${plur(l.length, 'recette')} « en mieux » sans aucune app concurrente dans le top 10 :</p>${liste(l.map(x => `<b>${chE(x.kw)}</b> <span class="ch-muted">top 3 : ${x.top.slice(0, 3).map(y => chE(y.conc || y.dom)).join(', ')}</span>`))}`
+      : '<p>Toutes les recettes suivies ont au moins une app concurrente dans le top 10.</p>', { page: 'seo' });
+  }
+  if (compte) {
+    const l = D.serp.filter(x => x.d === j && x.conc === compte.nom && x.type === 'organique').sort((a, b) => a.pos - b.pos);
+    const pv = partDeVoix(j, 'tous').parts.find(p => p.nom === compte.nom), pvp = jp ? partDeVoix(jp, 'tous').parts.find(p => p.nom === compte.nom) : null;
+    if (!l.length) return R(`<p><b>${chE(compte.nom)}</b> n’est dans aucun top 10 Google sur nos mots-clés au ${chJourCourt(j)}${compte.type === 'nous' ? ' (normal tant que poa-food.fr n’est pas en ligne)' : ''}.</p>`, { page: 'seo' });
+    const meilleur = {}; l.forEach(x => { if (!(x.kw in meilleur)) meilleur[x.kw] = x; });
+    return R(`<p><b>${chE(compte.nom)}</b> sur Google (relevé du ${chJourCourt(j)}) : présent dans le top 10 sur <b>${plur(Object.keys(meilleur).length, 'mot-clé', 'mots-clés')}</b>, part de voix <b>${pct(pv ? pv.v : 0, 1)}</b>${pvp ? ` (${pct(pvp.v, 1)} au relevé précédent)` : ''}.</p>
+      ${liste(Object.values(meilleur).slice(0, 8).map(x => `${chRang(x.pos)} sur « ${chE(x.kw)} » ${lienExt(x.url, 'page')}`))}`, { page: 'seo', suggestions: concPubs().some(c => c.nom === compte.nom) ? [`Pubs de ${compte.nom}`, 'Territoires libres pour POA'] : ['Territoires libres pour POA', 'Part de voix Google'] });
+  }
+  const pv = partDeVoix(j, 'tous');
+  return R(`<p>Part de voix sur Google (${plur(pv.mots, 'mot-clé', 'mots-clés')}, relevé du ${chJourCourt(j)}) :</p>${tableau(['Site', 'Clics estimés'], pv.parts.slice(0, 8).map(p => [chE(p.nom), pct(p.v, 1)]))}
+    ${source('Chaque position vaut une part de clics estimée (n°1 ≈ 28 %, n°10 ≈ 1,5 %).')}`, { page: 'seo', suggestions: ['Territoires libres pour POA', 'Qui est premier sur « lasagnes healthy » ?'] });
+}
+function repAso(t, compte) {
+  if (!seoDispo()) return repSansSeo();
+  const stores = /play|android/.test(t) ? ['Google Play'] : /app ?store|apple|iphone|ios/.test(t) ? ['App Store'] : ['App Store', 'Google Play'];
+  if (compte) {
+    const lignes = stores.map(st => { const f = dernieresFiches(st).find(x => x.conc === compte.nom);
+      return f ? `<b>${st}</b> : <b>${f.note === null ? '·' : fr(f.note, 2) + ' ★'}</b>, ${f.avis === null ? '·' : fr(f.avis)} avis${f.dAvis !== null ? ` (${signe(f.dAvis)}${fr(f.dAvis)} depuis le relevé précédent)` : ''}${f.maj ? `, mise à jour le ${chJourCourt(f.maj)}` : ''}` : `<b>${st}</b> : pas de fiche suivie`; });
+    const pos = SEOD.data.aso.filter(a => a.conc === compte.nom && stores.includes(a.store) && a.d === seoDernier(SEOD.data.joursAso)).sort((a, b) => a.pos - b.pos).slice(0, 6);
+    return R(`<p><b>${chE(compte.nom)}</b> dans les stores :</p>${liste(lignes)}${pos.length ? `<p>Meilleures positions :</p>${liste(pos.map(a => `${chRang(a.pos)} sur « ${chE(a.kw)} » (${a.store})`))}` : ''}`, { page: 'seo', suggestions: [`Pubs de ${compte.nom}`, 'Notes des apps sur Google Play'] });
+  }
+  return R(stores.map(st => `<p class="ch-net"><b>${st}</b></p>${tableau(['App', 'Note', 'Avis'], dernieresFiches(st).map(f => [chE(f.conc), f.note === null ? '·' : fr(f.note, 2), f.avis === null ? '·' : fr(f.avis)]))}`).join(''), { page: 'seo' });
+}
+function repPubs(t, compte) {
+  if (!seoDispo()) return repSansSeo();
+  const D = SEOD.data;
+  if (compte && compte.type !== 'nous') {
+    const l = D.annonces.filter(a => a.conc === compte.nom && a.src !== 'google_recherche').sort((a, b) => (b.jours || 0) - (a.jours || 0));
+    const kws = [...new Set(D.annonces.filter(a => a.conc === compte.nom && a.src === 'google_recherche').map(a => a.kw))];
+    if (!l.length && !kws.length) return R(`<p>Aucune publicité de <b>${chE(compte.nom)}</b> relevée (Meta et Google, France).</p>`, { page: 'seo' });
+    const m = l.filter(a => a.src === 'meta').length, g = l.filter(a => a.src === 'google_ads').length;
+    return R(`<p><b>${chE(compte.nom)}</b> : ${plur(m, 'pub')} Meta et ${plur(g, 'pub')} Google relevées${kws.length ? `, et des annonces sur ${plur(kws.length, 'de nos mots-clés', 'de nos mots-clés')} (${kws.slice(0, 4).map(k => `« ${chE(k)} »`).join(', ')})` : ''}.</p>
+      ${l.length ? `<p>Les plus anciennes (souvent les plus rentables) :</p>${liste(l.slice(0, 3).map(a => `<b>${a.jours ? fr(a.jours) + ' j' : '·'}</b> · ${a.src === 'meta' ? 'Meta' : 'Google'}${a.format ? ` · ${chE(a.format)}` : ''}${a.texte ? `<br><span class="ch-muted">« ${chE(court(a.texte, 110))} »</span>` : ''}`))}` : ''}`,
+    { page: 'seo', suggestions: ['Qui fait le plus de pubs ?', `Fiche de ${compte.nom}`] });
+  }
+  const rows = concPubs().map(c => [c.nom, D.annonces.filter(a => a.conc === c.nom && a.src === 'meta').length, D.annonces.filter(a => a.conc === c.nom && a.src === 'google_ads').length])
+    .sort((a, b) => (b[1] + b[2]) - (a[1] + a[2]));
+  return R(`<p>Publicités relevées par concurrent :</p>${tableau(['Concurrent', 'Meta', 'Google'], rows.map(r => [chE(r[0]), fr(r[1]), fr(r[2])]))}${source('Meta Ad Library et Google Ads Transparency Center, France, relevés toutes les deux semaines.')}`, { page: 'seo' });
+}
+
 const CH_MOTS_COMMUNS = new Set(('publication publications posts post videos video reels reel carrousels carrousel vues abonnes abonnement followers poa nous notre nos instagram insta tiktok facebook '
   + 'mois semaine semaines jour jours annee engagement interactions interaction audience visites clics compte comptes concurrents concurrent veille presse donnees chiffres '
   + 'notre audience rythme frequence formats format alertes alerte fiche meilleures meilleurs meilleure meilleur debut lancement toujours temps quoi cette ces son ses leur leurs '
@@ -492,6 +580,10 @@ function repondre(question) {
       { suggestions: compte ? [`Rythme de publication de ${compte.nom}`, `Abonnés de ${compte.nom}`] : CH_SUGGESTIONS_BASE.slice(0, 4) });
   }
 
+  if (['seo', 'aso', 'pubs'].includes(intent)) CHAT.ctx = { compte, net: CHAT.ctx.net, intent };
+  if (intent === 'seo') return repSeo(t, compte);
+  if (intent === 'aso') return repAso(t, compte);
+  if (intent === 'pubs') return repPubs(t, compte);
   // Un nom de compte que je ne reconnais pas (« rythme de Kiabi ») : ne pas répondre sur POA à la place
   if (!compte) {
     const inconnu = chNomInconnu(t);
@@ -589,7 +681,7 @@ function chatSuggestionsAccueil() {
   if (!intelDispo()) return ['Nos vues Instagram ce mois-ci', 'Notre rythme de publication', 'Âge de notre audience TikTok', 'Les données sont à jour jusqu’à quand ?'];
   const noms = INTEL.data.comptes.filter(c => c.type !== 'nous' && c.actif).map(c => c.nom);
   const a = noms[0] || 'Jow', b = noms[1] || a;
-  return [`Rythme de publication de ${a}`, 'Qui publie le plus sur Instagram ?', `Meilleures publications de ${b}`, 'Nos vues Instagram ce mois-ci', 'Les données sont à jour jusqu’à quand ?'];
+  return [`Rythme de publication de ${a}`, 'Qui publie le plus sur Instagram ?', `Pubs de ${b}`, 'Part de voix Google', 'Nos vues Instagram ce mois-ci'];
 }
 
 function chatBulle(cls, html) {
