@@ -14,8 +14,11 @@
  *   - SEO Google : acteur Apify apify~google-search-scraper (top 10 + annonces de chaque recherche)
  *   - SEA Google : acteur Apify solidcode~ads-transparency-scraper (Google Ads Transparency Center)
  *   - Pubs Meta : acteur Apify curious_coder~facebook-ads-library-scraper (Meta Ad Library, France)
- * Chaque lancement Apify a un plafond de dépense (maxTotalChargeUsd) : le crédit gratuit de 5 $ par mois
+ * Chaque lancement Apify a un plafond de dépense (maxTotalChargeUsd) et un nombre maximum de résultats :
+ * on paie ce qui est réellement collecté, le plafond n'est qu'un garde-fou. Le crédit gratuit de 5 $ par mois
  * est partagé avec les relevés Instagram et TikTok de la veille.
+ * Le compte gratuit n'accepte que 5 robots en même temps : les lancements passent par une file d'attente,
+ * vidée au fil des vérifications de recupererCollecteSeo.
  */
 
 const SEO = {
@@ -27,11 +30,11 @@ const SEO = {
   ACTEUR_SERP: 'apify~google-search-scraper',
   ACTEUR_GADS: 'solidcode~ads-transparency-scraper',
   ACTEUR_META: 'curious_coder~facebook-ads-library-scraper',
-  PLAFOND_USD: { serp: 0.25, gads: 0.15, meta: 0.15 },
+  PLAFOND_USD: { serp: 0.5, gads: 0.15, meta: 0.5 },  // 0,50 $ : minimum imposé par certains robots
   PUBS_PAR_CONCURRENT: 20,
   ASO_PROFONDEUR: 50,               // classement suivi jusqu'à la 50e place
   GARDER_JOURS: 400,
-  ESSAIS_MAX: 8,
+  ESSAIS_MAX: 14,
 };
 
 const SEO_MOTS_ENTETE = ['Mot-clé', 'Groupe', 'SEO', 'ASO', 'Actif'];
@@ -107,37 +110,63 @@ function lancerCollecteSeo_(forcerPubs) {
   // 1. ASO : gratuit, en direct
   try { bilan.push('App Store ' + seoAsoApple_(mots, conc)); } catch (e) { bilan.push('App Store en erreur (' + e.message + ')'); }
   try { bilan.push('Google Play ' + seoAsoPlay_(mots, conc)); } catch (e) { bilan.push('Google Play en erreur (' + e.message + ')'); }
-  // 2. Apify : lancements, résultats récupérés par recupererCollecteSeo
-  const runs = {};
+  // 2. Apify : file de lancements, vidée ici puis par recupererCollecteSeo (5 robots simultanés au plus)
+  const etat = { runs: { gads: [] }, file: [], essais: 0, date: seoAujourdhui_() };
   const token = PropertiesService.getScriptProperties().getProperty('APIFY_TOKEN');
   if (!token) bilan.push('Apify non branché (APIFY_TOKEN absent)');
   else {
     const semaine = Number(Utilities.formatDate(new Date(), AUTO.FUSEAU, 'w'));
     const pubs = forcerPubs || semaine % SEO.PUBS_TOUTES_LES === 0;
     const motsSeo = mots.filter(m => m.seo).map(m => m.mot);
-    const lancer = (cle, acteur, entree, plafond, items) => {
-      try { runs[cle] = seoApifyLancer_(acteur, entree, plafond, items); bilan.push(cle + ' lancé'); }
-      catch (e) { bilan.push(cle + ' en erreur (' + e.message + ')'); }
-    };
-    if (motsSeo.length) lancer('serp', SEO.ACTEUR_SERP, { queries: motsSeo.join('\n'), countryCode: SEO.PAYS, languageCode: SEO.LANGUE,
-      maxPagesPerQuery: 1, mobileResults: false, includeUnfilteredResults: false, saveHtml: false, saveHtmlToKeyValueStore: false }, SEO.PLAFOND_USD.serp, motsSeo.length);
+    if (motsSeo.length) etat.file.push({ cle: 'serp', acteur: SEO.ACTEUR_SERP, plafond: SEO.PLAFOND_USD.serp, items: motsSeo.length,
+      entree: { queries: motsSeo.join('\n'), countryCode: SEO.PAYS, languageCode: SEO.LANGUE, maxPagesPerQuery: 1, mobileResults: false,
+        includeUnfilteredResults: false, saveHtml: false, saveHtmlToKeyValueStore: false } });
     if (pubs) {
       const annonceurs = conc.filter(c => c.type === 'concurrent');
+      // Pubs Meta : un seul lancement pour tous les concurrents (l'acteur attend des objets { url })
+      const urls = annonceurs.filter(c => c.pubs).map(c => ({ url: 'https://www.facebook.com/ads/library/?active_status=active&ad_type=all&country=FR&media_type=all&search_type=keyword_unordered&q=' + encodeURIComponent(c.pubs) }));
+      if (urls.length) etat.file.push({ cle: 'meta', acteur: SEO.ACTEUR_META, plafond: SEO.PLAFOND_USD.meta, items: SEO.PUBS_PAR_CONCURRENT * urls.length + 30,
+        entree: { urls: urls, limitPerSource: SEO.PUBS_PAR_CONCURRENT, count: SEO.PUBS_PAR_CONCURRENT * urls.length, scrapeAdDetails: false,
+          'scrapePageAds.activeStatus': 'active', 'scrapePageAds.countryCode': 'FR' } });
       // Google Ads Transparency : un lancement par domaine (l'acteur prend une recherche à la fois)
-      runs.gads = [];
-      annonceurs.filter(c => c.domaine).forEach(c => {
-        try { runs.gads.push({ id: seoApifyLancer_(SEO.ACTEUR_GADS, { searchQuery: c.domaine, maxResults: SEO.PUBS_PAR_CONCURRENT, region: 'FR' }, SEO.PLAFOND_USD.gads / annonceurs.length, SEO.PUBS_PAR_CONCURRENT), conc: c.nom }); }
-        catch (e) { bilan.push('Google Ads ' + c.nom + ' en erreur (' + e.message + ')'); }
-      });
-      if (runs.gads.length) bilan.push('Google Ads lancé (' + runs.gads.length + ' domaines)');
-      const urls = annonceurs.filter(c => c.pubs).map(c => 'https://www.facebook.com/ads/library/?active_status=active&ad_type=all&country=FR&media_type=all&search_type=keyword_unordered&q=' + encodeURIComponent(c.pubs));
-      if (urls.length) lancer('meta', SEO.ACTEUR_META, { urls: urls, limitPerSource: SEO.PUBS_PAR_CONCURRENT, count: SEO.PUBS_PAR_CONCURRENT * urls.length,
-        scrapeAdDetails: false, 'scrapePageAds.activeStatus': 'active', 'scrapePageAds.countryCode': 'FR' }, SEO.PLAFOND_USD.meta, SEO.PUBS_PAR_CONCURRENT * urls.length + 30);
+      const avecDomaine = annonceurs.filter(c => c.domaine);
+      avecDomaine.forEach(c => etat.file.push({ cle: 'gads', conc: c.nom, acteur: SEO.ACTEUR_GADS, plafond: SEO.PLAFOND_USD.gads / avecDomaine.length,
+        items: SEO.PUBS_PAR_CONCURRENT, entree: { searchQuery: c.domaine, maxResults: SEO.PUBS_PAR_CONCURRENT, region: 'FR' } }));
+    }
+    seoViderFile_(etat, bilan);
+  }
+  const actifs = seoRunsActifs_(etat);
+  if (actifs) PropertiesService.getScriptProperties().setProperty('SEO_RUNS', JSON.stringify(etat));
+  else PropertiesService.getScriptProperties().deleteProperty('SEO_RUNS');
+  if (actifs) seoRelancer_('recupererCollecteSeo', 6);
+  seoJournal_('SEO : lancement', bilan.join(' · '));
+}
+
+/** Lance les relevés en attente tant qu'Apify accepte (limite de robots simultanés du compte gratuit). */
+function seoViderFile_(etat, bilan) {
+  const lances = {};
+  etat.runs = etat.runs || {}; etat.runs.gads = etat.runs.gads || [];
+  etat.file = etat.file || [];
+  while (etat.file.length) {
+    const t = etat.file[0];
+    try {
+      const id = seoApifyLancer_(t.acteur, t.entree, t.plafond, t.items);
+      if (t.cle === 'gads') etat.runs.gads.push({ id: id, conc: t.conc }); else etat.runs[t.cle] = id;
+      lances[t.cle] = (lances[t.cle] || 0) + 1;
+      etat.file.shift();
+    } catch (e) {
+      if (/concurrent/i.test(e.message)) break;   // plus de place : on réessaie à la prochaine vérification
+      bilan.push((t.cle === 'gads' ? 'Google Ads ' + t.conc : t.cle) + ' en erreur (' + seoCourt_(e.message, 160) + ')');
+      etat.file.shift();
     }
   }
-  PropertiesService.getScriptProperties().setProperty('SEO_RUNS', JSON.stringify({ runs: runs, essais: 0, date: seoAujourdhui_() }));
-  if (Object.keys(runs).length) seoRelancer_('recupererCollecteSeo', 6);
-  seoJournal_('SEO : lancement', bilan.join(' · '));
+  const noms = { serp: 'Google', meta: 'pubs Meta', gads: 'Google Ads' };
+  Object.keys(lances).forEach(k => bilan.push(noms[k] + ' lancé' + (k === 'gads' ? ' (' + lances[k] + ' domaines)' : '')));
+  if (etat.file.length) bilan.push(etat.file.length + ' relevé(s) en file d\'attente');
+}
+function seoRunsActifs_(etat) {
+  const r = etat.runs || {};
+  return !!(r.serp || r.meta || (r.gads && r.gads.length) || (etat.file && etat.file.length));
 }
 
 /** Récupère les résultats Apify ; se reprogramme tant que des relevés tournent. */
@@ -145,15 +174,14 @@ function recupererCollecteSeo() {
   ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'recupererCollecteSeo').forEach(t => ScriptApp.deleteTrigger(t));
   const sp = PropertiesService.getScriptProperties();
   const etat = JSON.parse(sp.getProperty('SEO_RUNS') || '{"runs":{}}');
+  etat.runs = etat.runs || {};
   const runs = etat.runs, bilan = [];
   const conc = seoConcurrents_(), mots = seoMots_();
   const fini = id => { const s = seoApifyEtat_(id); return ['SUCCEEDED', 'FAILED', 'ABORTED', 'TIMED-OUT'].includes(s.status) ? s : null; };
-  let enCours = false;
 
   if (runs.serp) {
     const s = fini(runs.serp);
-    if (!s) enCours = true;
-    else { if (s.status === 'SUCCEEDED') bilan.push('Google ' + seoTraiterSerp_(seoApifyItems_(s.defaultDatasetId), mots, conc, etat.date) + ' lignes'); else bilan.push('Google : ' + s.status); delete runs.serp; }
+    if (s) { if (s.status === 'SUCCEEDED') bilan.push('Google ' + seoTraiterSerp_(seoApifyItems_(s.defaultDatasetId), mots, conc, etat.date) + ' lignes'); else bilan.push('Google : ' + s.status); delete runs.serp; }
   }
   if (runs.gads && runs.gads.length) {
     const reste = [];
@@ -163,17 +191,17 @@ function recupererCollecteSeo() {
       if (!s) { reste.push(r); return; }
       if (s.status === 'SUCCEEDED') n += seoTraiterGads_(seoApifyItems_(s.defaultDatasetId), r.conc, etat.date);
     });
-    if (n || !reste.length) bilan.push('Google Ads ' + n + ' annonces');
+    if (n || (!reste.length && !(etat.file || []).some(t => t.cle === 'gads'))) bilan.push('Google Ads ' + n + ' annonces');
     runs.gads = reste;
-    if (reste.length) enCours = true; else delete runs.gads;
   }
   if (runs.meta) {
     const s = fini(runs.meta);
-    if (!s) enCours = true;
-    else { if (s.status === 'SUCCEEDED') bilan.push('Meta ' + seoTraiterMeta_(seoApifyItems_(s.defaultDatasetId), conc, etat.date) + ' annonces'); else bilan.push('Meta : ' + s.status); delete runs.meta; }
+    if (s) { if (s.status === 'SUCCEEDED') bilan.push('Meta ' + seoTraiterMeta_(seoApifyItems_(s.defaultDatasetId), conc, etat.date) + ' annonces'); else bilan.push('Meta : ' + s.status); delete runs.meta; }
   }
+  seoViderFile_(etat, bilan);
+  const enCours = seoRunsActifs_(etat);
   etat.essais = (etat.essais || 0) + 1;
-  if (enCours && etat.essais < SEO.ESSAIS_MAX) { sp.setProperty('SEO_RUNS', JSON.stringify(etat)); seoRelancer_('recupererCollecteSeo', 10); }
+  if (enCours && etat.essais < SEO.ESSAIS_MAX) { sp.setProperty('SEO_RUNS', JSON.stringify(etat)); seoRelancer_('recupererCollecteSeo', etat.file && etat.file.length ? 5 : 10); }
   else { sp.deleteProperty('SEO_RUNS'); if (enCours) bilan.push('abandon après ' + etat.essais + ' essais'); }
   if (bilan.length) seoJournal_('SEO : résultats', bilan.join(' · '));
 }
@@ -412,8 +440,17 @@ function seoApifyFetch_(chemin, opts) {
   return j;
 }
 function seoApifyLancer_(acteur, entree, plafondUsd, maxItems) {
-  const qs = '?maxTotalChargeUsd=' + Math.max(0.01, Math.round(plafondUsd * 100) / 100) + (maxItems ? '&maxItems=' + maxItems : '');
-  return seoApifyFetch_('/acts/' + acteur + '/runs' + qs, { method: 'post', contentType: 'application/json', payload: JSON.stringify(entree) }).data.id;
+  let plafond = Math.max(0.01, Math.round(plafondUsd * 100) / 100);
+  for (let essai = 0; ; essai++) {
+    const qs = '?maxTotalChargeUsd=' + plafond + (maxItems ? '&maxItems=' + maxItems : '');
+    try { return seoApifyFetch_('/acts/' + acteur + '/runs' + qs, { method: 'post', contentType: 'application/json', payload: JSON.stringify(entree) }).data.id; }
+    catch (e) {
+      // Certains robots refusent un plafond trop bas : on reprend leur minimum (jusqu'à 1 $), le nombre de résultats reste limité
+      const m = /minimum of \$\s*([\d.]+)/i.exec(e.message);
+      if (essai === 0 && m && Number(m[1]) > plafond && Number(m[1]) <= 1) { plafond = Number(m[1]); continue; }
+      throw e;
+    }
+  }
 }
 function seoApifyEtat_(id) { return seoApifyFetch_('/actor-runs/' + id).data; }
 function seoApifyItems_(dataset) { return seoApifyFetch_('/datasets/' + dataset + '/items?clean=true&format=json&limit=2000'); }
